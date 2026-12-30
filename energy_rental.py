@@ -138,20 +138,36 @@ def _rent_energy(
     logger.info(f"Renting {order_energy} energy for {src}, order {operation_id}")
 
     status = operation["status"]
-    while status not in ("completed", "failed", "voided", "expired"):
-        _sleep(deadline)
-        status = _request(
-            "GET", f"/chain_relayers/portal/operations/{operation_id}", deadline
-        )["operation"]["status"]
-    if status != "completed":
-        raise RentalUnavailable(f"order {operation_id} is {status}")
-
+    # Energy that a parallel transfer may use counts only when the order is completed
+    reserved = 0 if reuse_available else available
     while True:
         _, on_chain = _available_energy(tron_client, src)
-        if on_chain >= energy_needed:
+        if on_chain >= energy_needed + (0 if status == "completed" else reserved):
             logger.info(f"{src} has {on_chain} energy, order {operation_id}")
             return True
+        if status in ("failed", "voided", "expired"):
+            raise RentalUnavailable(f"order {operation_id} is {status}")
         _sleep(deadline)
+        if status != "completed":
+            status = _order_status(operation_id, deadline) or status
+
+
+def _order_status(operation_id, deadline) -> str | None:
+    """
+    The order is paid for, so an unanswered question about it doesn't end the wait:
+    the energy can still arrive, and the node shows it.
+    """
+    try:
+        answer = _request(
+            "GET",
+            f"/chain_relayers/portal/operations/{operation_id}",
+            deadline,
+            repeat=False,
+        )
+        return answer["operation"]["status"]
+    except (RentalUnavailable, KeyError, TypeError) as e:
+        logger.info(f"Status of order {operation_id} is unknown: {e}")
+        return None
 
 
 def _simulate_transfer(tron_client, src, dst, contract_address, raw_amount) -> int:
@@ -190,7 +206,7 @@ def _energy_fee(tron_client) -> int:
     raise RentalUnavailable("the node doesn't return getEnergyFee")
 
 
-def _request(method, path, deadline, body=None) -> dict:
+def _request(method, path, deadline, body=None, repeat=True) -> dict:
     """
     Repeats a request without a clear answer until the deadline. An order keeps
     its idempotency key, so repeating it can't buy the energy twice.
@@ -211,6 +227,8 @@ def _request(method, path, deadline, body=None) -> dict:
                 raise RentalUnavailable(error)
         except (requests.RequestException, ValueError) as e:
             error = type(e).__name__
+        if not repeat:
+            raise RentalUnavailable(error)
         logger.info(f"Energy rental {path}: {error}, repeating")
         try:
             _sleep(deadline)

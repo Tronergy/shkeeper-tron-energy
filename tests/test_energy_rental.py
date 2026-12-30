@@ -418,6 +418,31 @@ def test_sweep_burns_trx_as_before_when_the_service_is_down(chain, api, sweep, p
     assert chain.trc20_sent == [(MAIN, 25_000_000)]
 
 
+@pytest.mark.parametrize("fault", [401, 404, 500, "hang"])
+def test_sweep_uses_energy_that_arrived_when_the_order_status_is_unknown(
+    chain, api, sweep, fault
+):
+    api.faults[OPERATION] = [fault] * 1000
+    sweep()
+    assert len(api.orders) == 1
+    assert chain.trx_sent == []
+    assert chain.trc20_sent == [(MAIN, 25_000_000)]
+
+
+def test_unknown_order_status_does_not_end_the_wait(chain, api, monkeypatch):
+    api.delivers = False
+    api.faults[OPERATION] = [404, 401, 500]
+    handle = api.handle
+
+    def deliver_later(path, body):
+        if path.startswith(OPERATION):
+            chain.energy = 64_285
+        return handle(path, body)
+
+    monkeypatch.setattr(api, "handle", deliver_later)
+    assert rent(chain) is True
+
+
 def test_sweep_rents_nothing_when_the_main_account_is_empty(chain, api, sweep):
     chain.main_trx = Decimal("0.3")
     sweep()
