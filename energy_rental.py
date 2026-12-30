@@ -112,7 +112,12 @@ def _rent_energy(
         deadline,
         {"chain": "tron", "mode": "delegate_energy", "payload": payload},
     )
-    price = Decimal(quote["estimatedCostNative"])
+    price = Decimal(str(quote["estimatedCostNative"]))
+    if quote.get("unit", "TRX") != "TRX" or not price.is_finite() or price <= 0:
+        raise RentalUnavailable("the price is not usable")
+    # Without a price lock the order costs what the energy costs when it is bought
+    if not quote.get("quoteId"):
+        raise RentalUnavailable("the price is not locked")
     # The price includes activation if src is not on chain yet. Burning TRX
     # needs an activation too, so only the energy itself is compared.
     activation = Decimal(0) if is_active else Decimal("1.1")
@@ -126,9 +131,8 @@ def _rent_energy(
         "mode": "delegate_energy",
         "payload": {**payload, "duration_seconds": RENTAL_DURATION_SECONDS},
         "idempotencyKey": order_key,
+        "quoteId": quote["quoteId"],
     }
-    if quote.get("quoteId"):
-        order["quoteId"] = quote["quoteId"]
     operation = _request("POST", "/chain_relayers/portal/execute", deadline, order)
     operation_id = operation["operationId"]
     logger.info(f"Renting {order_energy} energy for {src}, order {operation_id}")

@@ -30,6 +30,7 @@ class RentalApi:
         self.requests = []
         self.orders = {}
         self.price = "1.45"
+        self.quote = {"unit": "TRX", "quoteId": "quote"}
         self.final_status = "completed"
         self.delivers = True
         # path prefix -> list of answers to give before the normal one:
@@ -74,7 +75,7 @@ class RentalApi:
 
     def handle(self, path, body):
         if path == ESTIMATE:
-            return {"ok": True, "estimatedCostNative": self.price, "quoteId": "quote"}
+            return {"ok": True, "estimatedCostNative": self.price, **self.quote}
         if path == EXECUTE:
             key = body["idempotencyKey"]
             if key not in self.orders:
@@ -352,6 +353,26 @@ def test_answer_that_trickles_in_does_not_hold_the_payout(
 
 def test_answer_that_is_too_long_is_refused(chain, api):
     api.price = "1.45" + "0" * 100_000
+    assert rent(chain) is False
+    assert api.orders == {}
+
+
+@pytest.mark.parametrize("quote", [{"unit": "TRX"}, {"unit": "TRX", "quoteId": None}])
+def test_no_order_without_a_price_lock(chain, api, quote):
+    api.quote = quote
+    assert rent(chain) is False
+    assert api.orders == {}
+
+
+@pytest.mark.parametrize("price", ["-5", "0", "NaN", "Infinity", True, None, "1,45"])
+def test_no_order_at_a_price_that_makes_no_sense(chain, api, price):
+    api.price = price
+    assert rent(chain) is False
+    assert api.orders == {}
+
+
+def test_no_order_when_the_price_is_not_in_trx(chain, api):
+    api.quote = {"unit": "USD", "quoteId": "quote"}
     assert rent(chain) is False
     assert api.orders == {}
 
