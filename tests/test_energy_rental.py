@@ -170,6 +170,7 @@ def api(chain, monkeypatch):
     monkeypatch.setattr(config, "TRON_NETWORK", TronNetwork.mainnet)
     monkeypatch.setattr(energy_rental, "POLL_INTERVAL", 0.02)
     monkeypatch.setattr(energy_rental, "REQUEST_TIMEOUT", 0.2)
+    monkeypatch.setattr(energy_rental, "_paused_until", 0.0, raising=False)
     yield api
     api.server.shutdown()
     api.server.server_close()
@@ -377,6 +378,13 @@ def test_no_order_when_the_price_is_not_in_trx(chain, api):
     assert api.orders == {}
 
 
+def test_no_order_when_there_is_no_time_left_to_wait_for_it(chain, api):
+    api.faults[ESTIMATE] = ["hang"] * 3
+    assert rent(chain) is False
+    time.sleep(0.5)
+    assert api.orders == {}
+
+
 #
 # Sweeps
 #
@@ -500,3 +508,46 @@ def test_trx_payout_rents_nothing(chain, api, payout):
     )
     wallet.Wallet("TRX").transfer(ONETIME, Decimal(1))
     assert api.requests == []
+
+
+def test_list_of_payouts_waits_once_when_the_service_is_down(chain, api, payout):
+    api.faults[ESTIMATE] = [500] * 1000
+    started = time.monotonic()
+    for _ in range(5):
+        assert payout()["status"] == "success"
+    assert time.monotonic() - started < 2
+    assert len(chain.trc20_sent) == 5
+
+
+def test_list_of_payouts_pays_once_for_energy_that_never_arrives(chain, api, payout):
+    api.delivers = False
+    for _ in range(5):
+        assert payout()["status"] == "success"
+    assert len(api.orders) == 1
+    assert len(chain.trc20_sent) == 5
+
+
+def test_rental_starts_again_after_the_pause(chain, api, monkeypatch):
+    monkeypatch.setattr(energy_rental, "PAUSE_AFTER_TIMEOUT", 0.1)
+    api.delivers = False
+    assert rent(chain) is False
+    api.delivers = True
+    assert rent(chain) is False
+    time.sleep(0.1)
+    assert rent(chain) is True
+
+
+def test_used_up_order_neither_waits_nor_pauses(chain, api, monkeypatch):
+    assert rent(chain, order_key="key") is True
+    chain.energy = 0
+    handle = api.handle
+    monkeypatch.setattr(
+        api,
+        "handle",
+        lambda path, body: {**handle(path, body), "status": "completed"},
+    )
+    started = time.monotonic()
+    assert rent(chain, order_key="key") is False
+    assert time.monotonic() - started < 0.5
+    monkeypatch.setattr(api, "handle", handle)
+    assert rent(chain, order_key="another") is True

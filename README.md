@@ -46,7 +46,7 @@ Without the key SHKeeper works exactly as before. To remove the module, delete t
 The transfer goes out as before and burns TRX. Keep the usual TRX on the fee-deposit account for this.
 
 - Renting happens before the USDT transfer is built. The module never sends, repeats or cancels a transfer, so it can't lose or double a payout.
-- SHKeeper counts on the energy only when its own node shows it on the account. It waits 40 seconds at most for the order.
+- SHKeeper counts on the energy only when its own node shows it on the account. It waits 40 seconds at most for the order. After such a wait it burns TRX for 5 minutes before it tries to rent again.
 - An unclear answer is repeated with the same order key, so the energy isn't bought twice.
 - If burning is cheaper at that moment, or the price can't be locked, it burns.
 - Energy that arrives too late is paid for as well, on top of the burned TRX. It stays on the account for an hour.

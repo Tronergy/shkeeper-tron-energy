@@ -27,10 +27,18 @@ RENTAL_DURATION_SECONDS = 3600
 SUN_PER_TRX = 1_000_000
 REQUEST_TIMEOUT = 10
 POLL_INTERVAL = 2
+PAUSE_AFTER_TIMEOUT = 300
 MAX_ANSWER_BYTES = 65_536
 
 
+_paused_until = 0.0
+
+
 class RentalUnavailable(Exception):
+    pass
+
+
+class RentalTimeout(RentalUnavailable):
     pass
 
 
@@ -85,6 +93,15 @@ def rent_energy(
             order_key or str(uuid.uuid4()),
             reuse_available,
         )
+    except RentalTimeout as e:
+        # Otherwise each payout of a long list would wait, and maybe pay, again
+        global _paused_until
+        _paused_until = time.monotonic() + PAUSE_AFTER_TIMEOUT
+        logger.warning(
+            f"Energy rental for {src} failed, burning TRX instead: {e}. "
+            f"Not renting for {PAUSE_AFTER_TIMEOUT} seconds"
+        )
+        return False
     except Exception as e:
         logger.warning(f"Energy rental for {src} failed, burning TRX instead: {e}")
         return False
@@ -101,6 +118,9 @@ def _rent_energy(
     if reuse_available and available >= energy_needed:
         logger.info(f"{src} has {available} of {energy_needed} energy, not renting")
         return True
+
+    if time.monotonic() < _paused_until:
+        raise RentalUnavailable("paused after a timeout")
 
     missing = energy_needed - available if reuse_available else energy_needed
     order_energy = max(missing, MIN_ORDER_ENERGY)
@@ -133,11 +153,17 @@ def _rent_energy(
         "idempotencyKey": order_key,
         "quoteId": quote["quoteId"],
     }
+    if deadline - time.monotonic() < config.ENERGY_RENTAL_TIMEOUT / 2:
+        raise RentalTimeout("too little time left to wait for an order")
     operation = _request("POST", "/chain_relayers/portal/execute", deadline, order)
     operation_id = operation["operationId"]
     logger.info(f"Renting {order_energy} energy for {src}, order {operation_id}")
 
     status = operation["status"]
+    # A repeated key returns the first order. Its energy may be used up already
+    repeated = status == "completed"
+    if repeated:
+        deadline = min(deadline, time.monotonic() + 5 * POLL_INTERVAL)
     # Energy that a parallel transfer may use counts only when the order is completed
     reserved = 0 if reuse_available else available
     while True:
@@ -147,7 +173,12 @@ def _rent_energy(
             return True
         if status in ("failed", "voided", "expired"):
             raise RentalUnavailable(f"order {operation_id} is {status}")
-        _sleep(deadline)
+        try:
+            _sleep(deadline)
+        except RentalTimeout:
+            if repeated:
+                raise RentalUnavailable(f"order {operation_id} is used up") from None
+            raise
         if status != "completed":
             status = _order_status(operation_id, deadline) or status
 
@@ -233,7 +264,7 @@ def _request(method, path, deadline, body=None, repeat=True) -> dict:
         try:
             _sleep(deadline)
         except RentalUnavailable:
-            raise RentalUnavailable(f"no answer in time, last error: {error}") from None
+            raise RentalTimeout(f"no answer in time, last error: {error}") from None
 
 
 def _send(method, path, body, timeout) -> tuple[int, bytes]:
@@ -290,5 +321,5 @@ def _error_code(content) -> str:
 
 def _sleep(deadline):
     if time.monotonic() + POLL_INTERVAL >= deadline:
-        raise RentalUnavailable("the energy didn't arrive in time")
+        raise RentalTimeout("the energy didn't arrive in time")
     time.sleep(POLL_INTERVAL)
