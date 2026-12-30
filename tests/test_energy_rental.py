@@ -468,6 +468,34 @@ def test_repeated_sweep_orders_once(chain, api, sweep):
     assert len(api.orders) == 1
 
 
+def test_sweep_that_ran_out_of_rented_energy_is_reported_and_repeated(
+    chain, api, sweep
+):
+    def out_of_energy(dst, amount):
+        tx = chain.send_trc20(dst, amount)
+        chain.energy = 0
+        receipt = {"receipt": {"result": "OUT_OF_ENERGY"}}
+        tx.broadcast.return_value.wait.return_value = receipt
+        return tx
+
+    chain.contract.functions.transfer.side_effect = out_of_energy
+    with pytest.raises(RuntimeError):
+        sweep()
+    chain.contract.functions.transfer.side_effect = chain.send_trc20
+    sweep()
+    assert len(api.orders) == 1
+    assert chain.trx_sent == [40_000_000]
+
+
+def test_sweep_without_the_module_sends_the_fee_as_configured(
+    chain, api, sweep, monkeypatch
+):
+    monkeypatch.setattr(energy_rental.config, "ENERGY_RENTAL_API_KEY", None)
+    monkeypatch.setattr(energy_rental.config, "INTERNAL_TX_FEE", Decimal(0))
+    sweep()
+    assert chain.trx_sent == [0]
+
+
 #
 # Payouts
 #

@@ -24,7 +24,7 @@ index 0a25ade..76d0350 100644
      SR_VOTING: bool = False
      SR_VOTES: Json[List[SrVote]] | None = None
 diff --git a/app/tasks.py b/app/tasks.py
-index 10b9b4f..45019be 100644
+index 10b9b4f..0143fb7 100644
 --- a/app/tasks.py
 +++ b/app/tasks.py
 @@ -34,6 +34,7 @@ from .utils import (
@@ -35,22 +35,39 @@ index 10b9b4f..45019be 100644
  from .logging import logger
  from .wallet_encryption import wallet_encryption
  
-@@ -389,24 +390,43 @@ def transfer_trc20_from(onetime_acc, symbol, store_id: int = 1):
+@@ -125,6 +126,7 @@ def transfer_trc20_from(onetime_acc, symbol, store_id: int = 1):
+     token_balance = contract.functions.balanceOf(onetime_publ_key)
+ 
+     tx_trx_res = None
++    energy_rented = False
+ 
+     def calc_sun_for_energy_delegation(energy, res):
+         trx: int = math.ceil(
+@@ -389,24 +391,49 @@ def transfer_trc20_from(onetime_acc, symbol, store_id: int = 1):
  
          main_acc_balance = tron_client.get_account_balance(main_publ_key)
  
 -        if main_acc_balance < config.get_internal_trc20_tx_fee():
 -            logger.warning(
 -                f"Main account hasn't enough currency: balance: {main_acc_balance} need: {config.get_internal_trc20_tx_fee()}.  Terminating transfer."
--            )
++        # Without TRX for bandwidth the energy could expire unused
++        energy_rented = (
++            main_acc_balance >= config.ENERGY_RENTAL_BANDWIDTH_TOPUP
++            and rent_energy(
++                tron_client,
++                onetime_publ_key,
++                main_publ_key,
++                contract_address,
++                int(token_balance),
++                order_key=sweep_order_key(
++                    onetime_publ_key, symbol, int(token_balance)
++                ),
+             )
 -            return
 -
 -        tx_trx = tron_client.trx.transfer(
 -            main_publ_key,
-+        # Without TRX for bandwidth the energy could expire unused
-+        if main_acc_balance >= config.ENERGY_RENTAL_BANDWIDTH_TOPUP and rent_energy(
-+            tron_client,
-             onetime_publ_key,
+-            onetime_publ_key,
 -            int(config.get_internal_trc20_tx_fee() * 1_000_000),
 -        )
 -        tx_trx._raw_data["expiration"] = current_timestamp() + 60_000
@@ -59,14 +76,10 @@ index 10b9b4f..45019be 100644
 -        tx_trx_res = tx_trx.broadcast().wait()
 -        logger.info(
 -            f"Fee sent to {onetime_publ_key} with TXID {tx_trx.txid}. Details: {tx_trx_res}"
--        )
-+            main_publ_key,
-+            contract_address,
-+            int(token_balance),
-+            order_key=sweep_order_key(onetime_publ_key, symbol, int(token_balance)),
-+        ):
+         )
++        if energy_rented:
 +            # Energy is rented, only bandwidth may need TRX
-+            trx_to_send = Decimal(0)
++            trx_to_send = None
 +            if not has_free_bw(
 +                onetime_publ_key, config.BANDWIDTH_PER_TRC20_TRANSFER_CALL
 +            ):
@@ -74,7 +87,7 @@ index 10b9b4f..45019be 100644
 +        else:
 +            trx_to_send = config.get_internal_trc20_tx_fee()
 +
-+        if trx_to_send:
++        if trx_to_send is not None:
 +            if main_acc_balance < trx_to_send:
 +                logger.warning(
 +                    f"Main account hasn't enough currency: balance: {main_acc_balance} need: {trx_to_send}.  Terminating transfer."
@@ -96,6 +109,17 @@ index 10b9b4f..45019be 100644
  
      #
      # Same flow for both modes
+@@ -423,6 +450,10 @@ def transfer_trc20_from(onetime_acc, symbol, store_id: int = 1):
+         f"{token_balance / 10**precision} {symbol} sent to {main_publ_key} with {tx_token.txid}. Details: {tx_token_res}"
+     )
+ 
++    if energy_rented and tx_token_res.get("receipt", {}).get("result") != "SUCCESS":
++        # The address has no TRX to burn. Let scan_accounts repeat the sweep
++        raise RuntimeError(f"Sweep {tx_token.txid} with rented energy failed")
++
+     if config.ENERGY_DELEGATION_MODE:
+         if config.DEVMODE_CELERY_NODELAY:
+             undelegate_energy(onetime_publ_key, store_id=store_id)
 diff --git a/app/wallet.py b/app/wallet.py
 index 0450f0c..419dd19 100644
 --- a/app/wallet.py
