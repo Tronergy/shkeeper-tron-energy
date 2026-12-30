@@ -1,0 +1,43 @@
+name: test
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: module
+      - uses: actions/checkout@v4
+        with:
+          repository: vsys-host/tron-shkeeper
+          ref: v2.0.0
+          path: shkeeper
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install -r shkeeper/requirements.txt pytest
+      - name: Apply the module
+        run: |
+          cp module/energy_rental.py shkeeper/app/
+          cp module/tests/test_energy_rental.py shkeeper/tests/
+          cd shkeeper && git apply ../module/energy-rental.patch
+      - run: python -m pytest -q
+        working-directory: shkeeper
+
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t tron-shkeeper:2.0.0-energy .
+      - name: Run the module's tests inside the image
+        run: |
+          docker run --rm -v "$PWD/tests:/tests:ro" tron-shkeeper:2.0.0-energy \
+            sh -c "pip install -q pytest && cp /tests/test_energy_rental.py /app/tests/ && python -m pytest -q"

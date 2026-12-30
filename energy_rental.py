@@ -1,0 +1,229 @@
+"""
+Rents energy for a TRC20 transfer instead of burning TRX for it.
+
+Rental never decides if a transfer happens. rent_energy() returns True only when
+the energy is visible on chain. In every other case it returns False, and the
+caller sends the transfer the usual way, burning TRX.
+"""
+
+import time
+import uuid
+from decimal import Decimal
+
+import requests
+import tronpy.exceptions
+from tronpy import Tron
+from tronpy.abi import trx_abi
+
+from .config import config
+from .logging import logger
+from .schemas import TronNetwork
+
+MIN_ORDER_ENERGY = 32_000
+RENTAL_DURATION_SECONDS = 3600
+SUN_PER_TRX = 1_000_000
+REQUEST_TIMEOUT = 10
+POLL_INTERVAL = 2
+
+
+class RentalUnavailable(Exception):
+    pass
+
+
+def is_enabled() -> bool:
+    return (
+        config.ENERGY_RENTAL_API_KEY is not None
+        and bool(config.ENERGY_RENTAL_API_KEY.get_secret_value())
+        and not config.ENERGY_DELEGATION_MODE
+        and config.TRON_NETWORK is TronNetwork.mainnet
+    )
+
+
+def sweep_order_key(address: str, symbol: str, token_balance: int) -> str:
+    """
+    Same key for repeated sweeps of the same balance within an hour, so that a
+    retried or restarted task finds its first order and doesn't pay twice.
+    """
+    hour = int(time.time() // RENTAL_DURATION_SECONDS)
+    return str(
+        uuid.uuid5(
+            uuid.NAMESPACE_URL,
+            f"tron-shkeeper:sweep:{address}:{symbol}:{token_balance}:{hour}",
+        )
+    )
+
+
+def rent_energy(
+    tron_client: Tron,
+    src: str,
+    dst: str,
+    contract_address: str,
+    raw_amount: int,
+    order_key: str | None = None,
+    reuse_available: bool = True,
+) -> bool:
+    """
+    Makes sure that src has enough energy to transfer raw_amount of a TRC20 token
+    to dst. Returns True when the energy is on chain, False to burn TRX instead.
+
+    reuse_available=False orders energy for this transfer even if src has some,
+    because a parallel transfer from the same account may be about to use it.
+    """
+    if not is_enabled():
+        return False
+    try:
+        return _rent_energy(
+            tron_client,
+            src,
+            dst,
+            contract_address,
+            raw_amount,
+            order_key or str(uuid.uuid4()),
+            reuse_available,
+        )
+    except Exception as e:
+        logger.warning(f"Energy rental for {src} failed, burning TRX instead: {e}")
+        return False
+
+
+def _rent_energy(
+    tron_client, src, dst, contract_address, raw_amount, order_key, reuse_available
+) -> bool:
+    deadline = time.monotonic() + config.ENERGY_RENTAL_TIMEOUT
+    energy_needed = _simulate_transfer(
+        tron_client, src, dst, contract_address, raw_amount
+    )
+    is_active, available = _available_energy(tron_client, src)
+    if reuse_available and available >= energy_needed:
+        logger.info(f"{src} has {available} of {energy_needed} energy, not renting")
+        return True
+
+    missing = energy_needed - available if reuse_available else energy_needed
+    order_energy = max(missing, MIN_ORDER_ENERGY)
+
+    payload = {"target_address": src, "energy_amount": order_energy}
+    quote = _request(
+        "POST",
+        "/chain_relayers/portal/estimate",
+        deadline,
+        {"chain": "tron", "mode": "delegate_energy", "payload": payload},
+    )
+    price = Decimal(quote["estimatedCostNative"])
+    # The price includes activation if src is not on chain yet. Burning TRX
+    # needs an activation too, so only the energy itself is compared.
+    activation = Decimal(0) if is_active else Decimal("1.1")
+    burn_cost = missing * _energy_fee(tron_client) / Decimal(SUN_PER_TRX) + activation
+    if price >= burn_cost:
+        logger.info(f"Renting costs {price} TRX, burning {burn_cost} TRX. Not renting")
+        return False
+
+    order = {
+        "chain": "tron",
+        "mode": "delegate_energy",
+        "payload": {**payload, "duration_seconds": RENTAL_DURATION_SECONDS},
+        "idempotencyKey": order_key,
+    }
+    if quote.get("quoteId"):
+        order["quoteId"] = quote["quoteId"]
+    operation = _request("POST", "/chain_relayers/portal/execute", deadline, order)
+    operation_id = operation["operationId"]
+    logger.info(f"Renting {order_energy} energy for {src}, order {operation_id}")
+
+    status = operation["status"]
+    while status not in ("completed", "failed", "voided", "expired"):
+        _sleep(deadline)
+        status = _request(
+            "GET", f"/chain_relayers/portal/operations/{operation_id}", deadline
+        )["operation"]["status"]
+    if status != "completed":
+        raise RentalUnavailable(f"order {operation_id} is {status}")
+
+    while True:
+        _, on_chain = _available_energy(tron_client, src)
+        if on_chain >= energy_needed:
+            logger.info(f"{src} has {on_chain} energy, order {operation_id}")
+            return True
+        _sleep(deadline)
+
+
+def _simulate_transfer(tron_client, src, dst, contract_address, raw_amount) -> int:
+    result = tron_client.provider.make_request(
+        "wallet/triggerconstantcontract",
+        {
+            "owner_address": src,
+            "contract_address": contract_address,
+            "function_selector": "transfer(address,uint256)",
+            "parameter": trx_abi.encode_single(
+                "(address,uint256)", (dst, raw_amount)
+            ).hex(),
+            "visible": True,
+        },
+    )
+    energy = int(result.get("energy_used", 0))
+    ret = result.get("transaction", {}).get("ret", [{}])[0].get("ret")
+    if not result.get("result", {}).get("result") or ret == "FAILED" or not energy:
+        raise RentalUnavailable("the node can't simulate the transfer")
+    return energy
+
+
+def _available_energy(tron_client, address) -> tuple[bool, int]:
+    try:
+        resource = tron_client.get_account_resource(address)
+    except tronpy.exceptions.AddressNotFound:
+        return False, 0
+    return True, max(resource.get("EnergyLimit", 0) - resource.get("EnergyUsed", 0), 0)
+
+
+def _energy_fee(tron_client) -> int:
+    parameters = tron_client.provider.make_request("wallet/getchainparameters")
+    for parameter in parameters["chainParameter"]:
+        if parameter["key"] == "getEnergyFee":
+            return parameter["value"]
+    raise RentalUnavailable("the node doesn't return getEnergyFee")
+
+
+def _request(method, path, deadline, body=None) -> dict:
+    """
+    Repeats a request without a clear answer until the deadline. An order keeps
+    its idempotency key, so repeating it can't buy the energy twice.
+    """
+    while True:
+        error = None
+        try:
+            response = requests.request(
+                method,
+                f"{config.ENERGY_RENTAL_API_URL.rstrip('/')}{path}",
+                headers={
+                    "x-api-key": config.ENERGY_RENTAL_API_KEY.get_secret_value(),
+                    "User-Agent": "tron-shkeeper",
+                },
+                json=body,
+                timeout=min(REQUEST_TIMEOUT, max(deadline - time.monotonic(), 0.1)),
+                allow_redirects=False,
+            )
+            if response.status_code in (200, 202):
+                return response.json()
+            error = f"HTTP {response.status_code} {_error_code(response)}"
+            if response.status_code != 429 and response.status_code < 500:
+                raise RentalUnavailable(error)
+        except (requests.RequestException, ValueError) as e:
+            error = type(e).__name__
+        logger.info(f"Energy rental {path}: {error}, repeating")
+        try:
+            _sleep(deadline)
+        except RentalUnavailable:
+            raise RentalUnavailable(f"no answer in time, last error: {error}") from None
+
+
+def _error_code(response) -> str:
+    try:
+        body = response.json()
+        return str(body.get("code") or body.get("error") or "")[:100]
+    except (ValueError, AttributeError):
+        return ""
+
+
+def _sleep(deadline):
+    if time.monotonic() + POLL_INTERVAL >= deadline:
+        raise RentalUnavailable("the energy didn't arrive in time")
+    time.sleep(POLL_INTERVAL)
