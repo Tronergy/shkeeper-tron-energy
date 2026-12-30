@@ -64,7 +64,7 @@ Keep the key on the server. Tronergy never sees your private keys: it gets the a
 
 ## What is tested
 
-The [tests](tests/test_energy_rental.py) run in the code of tron-shkeeper 2.0.0 and inside the built image, on every change. A local server refuses, hangs, fails or cuts the answer off at each step, and every payout must still be sent exactly once. The energy estimate was compared with mainnet, read-only. No paid mainnet order has been made through this module yet, so watch your first sweep in the log: `kubectl -n shkeeper logs deploy/tron-shkeeper --all-containers | grep -i rent`.
+The [tests](tests/test_energy_rental.py) run in the code of tron-shkeeper 2.0.0 and inside the built image, on every change. A local server refuses, hangs, fails or cuts the answer off at each step, and every payout must still be sent exactly once. The energy estimate was compared with mainnet, read-only. No paid mainnet order has been made through this module yet, so watch your first sweep in the log: `kubectl -n shkeeper logs deploy/tron-shkeeper --all-containers | grep -i rent`. It has not been installed on a running SHKeeper server yet, so try it with a small amount first.
 
 Questions and errors: [issues](https://github.com/Tronergy/shkeeper-tron-energy/issues).
 
