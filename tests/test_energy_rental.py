@@ -1,4 +1,5 @@
 import json
+import socket
 import threading
 import time
 from decimal import Decimal
@@ -312,6 +313,47 @@ def test_sweep_key_is_stable_within_an_hour(monkeypatch):
     assert energy_rental.sweep_order_key(ONETIME, "USDT", 6) != key
     monkeypatch.setattr(energy_rental.time, "time", lambda: 10800)
     assert energy_rental.sweep_order_key(ONETIME, "USDT", 5) != key
+
+
+@pytest.mark.parametrize(
+    "start", [b"content-length: 9999\r\n\r\n", b"x: "], ids=["body", "header"]
+)
+def test_answer_that_trickles_in_does_not_hold_the_payout(
+    chain, api, monkeypatch, start
+):
+    server = socket.create_server(("127.0.0.1", 0))
+
+    def trickle(connection):
+        try:
+            connection.recv(65_536)
+            connection.sendall(b"HTTP/1.1 200 OK\r\n" + start)
+            for _ in range(100):
+                time.sleep(0.1)
+                connection.sendall(b" ")
+        except OSError:
+            pass
+
+    def serve():
+        while True:
+            try:
+                connection, _ = server.accept()
+            except OSError:
+                return
+            threading.Thread(target=trickle, args=(connection,), daemon=True).start()
+
+    threading.Thread(target=serve, daemon=True).start()
+    url = f"http://127.0.0.1:{server.getsockname()[1]}"
+    monkeypatch.setattr(energy_rental.config, "ENERGY_RENTAL_API_URL", url)
+    started = time.monotonic()
+    assert rent(chain) is False
+    assert time.monotonic() - started < 2
+    server.close()
+
+
+def test_answer_that_is_too_long_is_refused(chain, api):
+    api.price = "1.45" + "0" * 100_000
+    assert rent(chain) is False
+    assert api.orders == {}
 
 
 #

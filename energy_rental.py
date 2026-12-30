@@ -6,6 +6,9 @@ the energy is visible on chain. In every other case it returns False, and the
 caller sends the transfer the usual way, burning TRX.
 """
 
+import json
+import queue
+import threading
 import time
 import uuid
 from decimal import Decimal
@@ -24,6 +27,7 @@ RENTAL_DURATION_SECONDS = 3600
 SUN_PER_TRX = 1_000_000
 REQUEST_TIMEOUT = 10
 POLL_INTERVAL = 2
+MAX_ANSWER_BYTES = 65_536
 
 
 class RentalUnavailable(Exception):
@@ -190,21 +194,16 @@ def _request(method, path, deadline, body=None) -> dict:
     while True:
         error = None
         try:
-            response = requests.request(
+            status_code, content = _send(
                 method,
-                f"{config.ENERGY_RENTAL_API_URL.rstrip('/')}{path}",
-                headers={
-                    "x-api-key": config.ENERGY_RENTAL_API_KEY.get_secret_value(),
-                    "User-Agent": "tron-shkeeper",
-                },
-                json=body,
-                timeout=min(REQUEST_TIMEOUT, max(deadline - time.monotonic(), 0.1)),
-                allow_redirects=False,
+                path,
+                body,
+                min(REQUEST_TIMEOUT, max(deadline - time.monotonic(), 0.1)),
             )
-            if response.status_code in (200, 202):
-                return response.json()
-            error = f"HTTP {response.status_code} {_error_code(response)}"
-            if response.status_code != 429 and response.status_code < 500:
+            if status_code in (200, 202):
+                return json.loads(content)
+            error = f"HTTP {status_code} {_error_code(content)}"
+            if status_code != 429 and status_code < 500:
                 raise RentalUnavailable(error)
         except (requests.RequestException, ValueError) as e:
             error = type(e).__name__
@@ -215,9 +214,53 @@ def _request(method, path, deadline, body=None) -> dict:
             raise RentalUnavailable(f"no answer in time, last error: {error}") from None
 
 
-def _error_code(response) -> str:
+def _send(method, path, body, timeout) -> tuple[int, bytes]:
+    """
+    The timeout of requests covers one read, so an answer that arrives byte by byte
+    could hold a payout for hours. The thread makes it a limit for the whole request.
+    """
+    answers = queue.Queue()
+    give_up_at = time.monotonic() + timeout
+
+    def run():
+        try:
+            with requests.request(
+                method,
+                f"{config.ENERGY_RENTAL_API_URL.rstrip('/')}{path}",
+                headers={
+                    "x-api-key": config.ENERGY_RENTAL_API_KEY.get_secret_value(),
+                    "User-Agent": "tron-shkeeper",
+                },
+                json=body,
+                timeout=timeout,
+                allow_redirects=False,
+                stream=True,
+            ) as response:
+                content = bytearray()
+                # Byte by byte, so that a slow answer can't outlive give_up_at
+                for byte in response.iter_content(1):
+                    content += byte
+                    if len(content) > MAX_ANSWER_BYTES:
+                        raise ValueError("the answer is too long")
+                    if time.monotonic() > give_up_at:
+                        raise requests.Timeout()
+                answers.put((response.status_code, bytes(content)))
+        except Exception as e:
+            answers.put(e)
+
+    threading.Thread(target=run, daemon=True).start()
     try:
-        body = response.json()
+        answer = answers.get(timeout=timeout)
+    except queue.Empty:
+        raise requests.Timeout() from None
+    if isinstance(answer, Exception):
+        raise answer
+    return answer
+
+
+def _error_code(content) -> str:
+    try:
+        body = json.loads(content)
         return str(body.get("code") or body.get("error") or "")[:100]
     except (ValueError, AttributeError):
         return ""
