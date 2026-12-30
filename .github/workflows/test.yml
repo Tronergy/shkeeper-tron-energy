@@ -36,6 +36,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - run: grep -Eq '^ARG BASE=.+@sha256:[0-9a-f]{64}$' Dockerfile
       - run: docker build -t tron-shkeeper:2.0.0-energy .
       - name: Run the module's tests inside the image
         run: |
